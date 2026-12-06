@@ -3,6 +3,9 @@ const express = require("express");
 const Joi = require("joi");
 const path = require("path");
 const cors = require("cors");
+require("dotenv").config();
+const multer = require("multer");
+const { randomUUID } = require("crypto");
 
 const app = express();
 const port = process.env.PORT || 3001;
@@ -12,32 +15,58 @@ app.use(express.static(path.join(__dirname, "public")));
 app.use(express.json());
 app.use(cors());
 
-// MongoDB example from class
-const schema = new mongoose.Schema({
-    name: String,
+const pictureTypes = {
+    "image/jpeg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif"
+};
+
+const storage = multer.diskStorage({
+    destination: path.join(__dirname, "public", "images"),
+    filename: (req, file, callback) => {
+        callback(null, randomUUID() + pictureTypes[file.mimetype]);
+    }
 });
 
-const Message = mongoose.model("Message", schema);
+const upload = multer({
+    storage: storage,
+    limits: { fileSize: 5 * 1024 * 1024 },
+    fileFilter: (req, file, callback) => {
+        if (!pictureTypes[file.mimetype]) {
+            return callback(
+                new Error("Choose a JPG, PNG, WebP, or GIF picture.")
+            );
+        }
 
-const message = new Message({
-    name: "Hello World",
+        callback(null, true);
+    }
+});
+// Describe the artwork stored in MongoDB
+const artworkSchema = new mongoose.Schema({
+    title: { type: String, required: true },
+    medium: { type: String, required: true },
+    year: { type: String, required: true },
+    description: { type: String, required: true },
+    popupDescription: { type: String, required: true },
+    img_name: { type: String, required: true },
+    link: { type: String, default: "" }
 });
 
-async function createMessage() {
-    const result = await message.save();
-    console.log(result);
-}
+const Artwork = mongoose.model("Artwork", artworkSchema);
 
 mongoose
     .connect(process.env.MONGODB_URI, { dbName: "testdb" })
-    .then(() => {
+    .then(async () => {
         console.log("Connected to MongoDB...");
-        return createMessage();
+
+        if (process.argv.includes("--seed")) {
+            await seedArtworks();
+        }
     })
     .catch((err) => {
-        console.error("MongoDB error:", err);
+        console.error("MongoDB error:", err.name, err.code || "No error code");
     });
-
 // Artwork information
 let artworks = [
     {
@@ -102,43 +131,71 @@ let artworks = [
     }
 ];
 
+async function seedArtworks() {
+    for (const item of artworks) {
+        const artwork = { ...item };
+        delete artwork._id;
+
+        await Artwork.updateOne(
+            { link: artwork.link },
+            { $setOnInsert: artwork },
+            { upsert: true, runValidators: true }
+        );
+    }
+
+    console.log("Original artwork imported.");
+}
 // Provide artwork data to React
-app.get("/api/artworks", (req, res) => {
-    res.send(artworks);
+app.get("/api/artworks", async (req, res) => {
+    try {
+        const savedArtworks = await Artwork.find();
+        res.send(savedArtworks);
+    } catch {
+        res.status(500).send({
+            error: "Could not load artwork."
+        });
+    }
 });
 
-app.post("/api/artworks", (req, res) => {
+app.post("/api/artworks", upload.single("img"), async (req, res) => {    
+     if (!req.file) {
+        return res.status(400).send({
+            error: "Upload a picture of your artwork."
+        });
+    }
+
+    req.body.img_name = req.file.filename;
     const result = validateArtwork(req.body);
 
     if (result.error) {
-        res.status(400).send({
+        return res.status(400).send({
             error: result.error.details[0].message
         });
-        return;
     }
 
-    const artwork = {
-        _id: Math.max(0, ...artworks.map((artwork) => artwork._id)) + 1,
-        title: result.value.title,
-        medium: result.value.medium,
-        year: result.value.year,
-        description: result.value.description,
-        popupDescription: result.value.popupDescription,
-        img_name: result.value.img_name
-    };
+    try {
+        const artwork = new Artwork(result.value);
+        await artwork.save();
 
-    artworks.push(artwork);
-    res.status(201).send(artwork);
-});
-app.put("/api/artworks/:id", (req, res) => {
-    const artwork = artworks.find(
-        (item) => item._id === Number(req.params.id)
-    );
-
-    if (!artwork) {
-        return res.status(404).send({
-            error: "Artwork not found."
+        res.status(201).send(artwork);
+    } catch {
+        res.status(500).send({
+            error: "Could not save artwork."
         });
+    }
+});
+app.put("/api/artworks/:id", upload.single("img"), async (req, res) => {
+        if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+        return res.status(400).send({
+            error: "Invalid artwork ID."
+        });
+    }
+     req.body = req.body || {};
+
+    if (req.file) {
+        req.body.img_name = req.file.filename;
+    } else {
+        delete req.body.img_name;
     }
 
     const result = validateArtwork(req.body);
@@ -149,40 +206,50 @@ app.put("/api/artworks/:id", (req, res) => {
         });
     }
 
-    artwork.title = result.value.title;
-    artwork.medium = result.value.medium;
-    artwork.year = result.value.year;
-    artwork.description = result.value.description;
-    artwork.popupDescription = result.value.popupDescription;
-    artwork.img_name = result.value.img_name;
+    try {
+        const artwork = await Artwork.findByIdAndUpdate(
+            req.params.id,
+            { $set: result.value },
+            { returnDocument: "after", runValidators: true }
+        );
 
-    res.status(200).send(artwork);
+        if (!artwork) {
+            return res.status(404).send({
+                error: "Artwork not found."
+            });
+        }
+
+        res.send(artwork);
+    } catch {
+        res.status(500).send({
+            error: "Could not update artwork."
+        });
+    }
 });
-app.delete("/api/artworks/:id", (req, res) => {
-    const result = Joi.number().integer().min(1).required()
-        .validate(req.params.id);
-
-    if (result.error) {
+app.delete("/api/artworks/:id", async (req, res) => {
+    if (!mongoose.isObjectIdOrHexString(req.params.id)) {
         return res.status(400).send({
             error: "Invalid artwork ID."
         });
     }
 
-    const artwork = artworks.find(
-        (item) => item._id === result.value
-    );
+    try {
+        const artwork = await Artwork.findByIdAndDelete(
+            req.params.id
+        );
 
-    if (!artwork) {
-        return res.status(404).send({
-            error: "Artwork not found."
+        if (!artwork) {
+            return res.status(404).send({
+                error: "Artwork not found."
+            });
+        }
+
+        res.status(200).send(artwork);
+    } catch {
+        res.status(500).send({
+            error: "Could not delete artwork."
         });
     }
-
-    artworks = artworks.filter(
-        (item) => item._id !== result.value
-    );
-
-    res.status(200).send(artwork);
 });
 
 const validateArtwork = (artwork) => {
@@ -194,18 +261,35 @@ const validateArtwork = (artwork) => {
             .required(),
         description: Joi.string().trim().min(10).max(1000).required(),
         popupDescription: Joi.string().trim().min(10).max(2000).required(),
-        img_name: Joi.string().valid(
-            "hanwia.jpg",
-            "sqiud.jpg",
-            "sk8.jpg",
-            "skely.jpg",
-            "alien_cat.jpg",
-            "grain_glow.jpg"
-        ).required()
+        img_name: Joi.string().max(255).optional()    
     });
 
     return schema.validate(artwork);
 };
+app.use((err, req, res, next) => {
+    if (res.headersSent) {
+        return next(err);
+    }
+
+    if (err.code === "LIMIT_FILE_SIZE") {
+        return res.status(400).send({
+            error: "Your picture must be 5 MB or smaller."
+        });
+    }
+
+    if (
+        err instanceof multer.MulterError ||
+        err.message === "Choose a JPG, PNG, WebP, or GIF picture."
+    ) {
+        return res.status(400).send({
+            error: err.message
+        });
+    }
+
+    res.status(500).send({
+        error: "Could not complete the request."
+    });
+});
 app.listen(port, "0.0.0.0", function () {
     console.log("Server running on port " + port);
 });
