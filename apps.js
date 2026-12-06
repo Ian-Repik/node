@@ -14,7 +14,27 @@ const port = process.env.PORT || 3001;
 app.use(express.static(path.join(__dirname, "public")));
 app.use(express.json());
 app.use(cors());
+function requireAdmin(req, res, next) {
+    const password = process.env.ADMIN_PASSWORD;
 
+    if (!password) {
+        return res.status(503).send({
+            error: "Artwork management is unavailable."
+        });
+    }
+
+    if (req.get("X-Admin-Password") !== password) {
+        return res.status(401).send({
+            error: "Incorrect password."
+        });
+    }
+
+    next();
+}
+
+app.get("/api/admin/check", requireAdmin, (req, res) => {
+    res.send({ success: true });
+});
 const pictureTypes = {
     "image/jpeg": ".jpg",
     "image/png": ".png",
@@ -157,8 +177,8 @@ app.get("/api/artworks", async (req, res) => {
     }
 });
 
-app.post("/api/artworks", upload.single("img"), async (req, res) => {    
-     if (!req.file) {
+app.post("/api/artworks", requireAdmin, upload.single("img"), async (req, res) => {
+         if (!req.file) {
         return res.status(400).send({
             error: "Upload a picture of your artwork."
         });
@@ -184,8 +204,8 @@ app.post("/api/artworks", upload.single("img"), async (req, res) => {
         });
     }
 });
-app.put("/api/artworks/:id", upload.single("img"), async (req, res) => {
-        if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+app.put("/api/artworks/:id", requireAdmin, upload.single("img"), async (req, res) => {
+            if (!mongoose.isObjectIdOrHexString(req.params.id)) {
         return res.status(400).send({
             error: "Invalid artwork ID."
         });
@@ -226,8 +246,8 @@ app.put("/api/artworks/:id", upload.single("img"), async (req, res) => {
         });
     }
 });
-app.delete("/api/artworks/:id", async (req, res) => {
-    if (!mongoose.isObjectIdOrHexString(req.params.id)) {
+app.delete("/api/artworks/:id", requireAdmin, async (req, res) => {
+        if (!mongoose.isObjectIdOrHexString(req.params.id)) {
         return res.status(400).send({
             error: "Invalid artwork ID."
         });
